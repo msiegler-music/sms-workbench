@@ -1,9 +1,13 @@
 import argparse
+import hashlib
 import json
 import mimetypes
 import os
 import re
+import shutil
 import sqlite3
+import struct
+import subprocess
 import sys
 from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +16,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 WORK_DIR = os.path.abspath(".")
 DB_PATH = os.path.join(WORK_DIR, "messages.db")
 MEDIA_DIR = os.path.join(WORK_DIR, "media")
+EXPORT_DIR = os.path.join(WORK_DIR, "exports")
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -493,15 +498,15 @@ def query_msgs(conn, params):
 
     has_older = False
     has_newer = False
+    start_index = 1
     if rows:
         first, last = rows[0], rows[-1]
-        has_older = (
-            conn.execute(
-                f"SELECT 1 FROM messages WHERE {where_sql} AND (ts < ? OR (ts = ? AND id < ?)) LIMIT 1",
-                (*base_args, first["ts"], first["ts"], first["id"]),
-            ).fetchone()
-            is not None
-        )
+        before_cnt = conn.execute(
+            f"SELECT COUNT(*) FROM messages WHERE {where_sql} AND (ts < ? OR (ts = ? AND id < ?))",
+            (*base_args, first["ts"], first["ts"], first["id"]),
+        ).fetchone()[0]
+        start_index = before_cnt + 1
+        has_older = before_cnt > 0
         has_newer = (
             conn.execute(
                 f"SELECT 1 FROM messages WHERE {where_sql} AND (ts > ? OR (ts = ? AND id > ?)) LIMIT 1",
@@ -510,14 +515,32 @@ def query_msgs(conn, params):
             is not None
         )
 
+    size_cache = {}
+    messages_out = []
+    for r in rows:
+        d = dict(r)
+        if d.get("media"):
+            msizes = {}
+            for tok in d["media"].split(";"):
+                if "|" not in tok:
+                    continue
+                _, rel = tok.split("|", 1)
+                if rel not in size_cache:
+                    fpath = resolve_media_path(rel)
+                    size_cache[rel] = os.path.getsize(fpath) if fpath else None
+                msizes[rel] = size_cache[rel]
+            d["media_sizes"] = msizes
+        messages_out.append(d)
+
     return {
-        "messages": [dict(r) for r in rows],
+        "messages": messages_out,
         "total": stats["total"],
         "media_count": stats["media_count"],
         "min_ts": stats["min_ts"],
         "max_ts": stats["max_ts"],
         "has_older": has_older,
         "has_newer": has_newer,
+        "start_index": start_index,
     }
 
 
@@ -591,12 +614,23 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><title>SMS Workbench<
   .m.hi{border-color:#e3b341;box-shadow:0 0 0 1px #e3b341}
   .meta{font-size:11px;color:#7d8590;margin-bottom:3px;display:flex;justify-content:space-between;gap:12px}
   .m img,.m video{max-width:340px;max-height:340px;display:block;margin-top:5px;border:1px solid #30363d;cursor:pointer}
+  .m-media{display:inline-flex;flex-direction:column;gap:2px;margin-top:4px;margin-right:6px;vertical-align:top}
+  .m-media-meta{font-size:10px;color:#8b949e}
   mark{background:#6e5000;color:#fff;padding:0 1px}
   mark.cur{background:#d29922;color:#000}
 
-  .gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px}
-  .g-item{border:1px solid #2a2d32;background:#16191d;padding:5px;display:flex;flex-direction:column;gap:4px}
-  .g-item img,.g-item video{width:100%;height:140px;object-fit:cover;border:1px solid #222;cursor:pointer}
+  .gal-wrap{display:flex;align-items:flex-start;gap:6px}
+  .gal-gutter{position:relative;flex:0 0 68px;font-size:10px;color:#7d8590;text-align:right;user-select:none}
+  .gal-row-idx{position:absolute;right:2px;white-space:nowrap;line-height:1.2}
+  .gal{flex:1;min-width:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(var(--gal-min,160px),1fr));gap:8px}
+  .g-item{position:relative;border:1px solid #2a2d32;background:#16191d;padding:5px;display:flex;flex-direction:column;gap:4px}
+  .g-item.sel{border-color:#4ea1ff;background:#16202e}
+  .g-chk{position:absolute;top:8px;left:8px;width:16px;height:16px;accent-color:#4ea1ff;cursor:pointer;z-index:2}
+  .exp-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 10px;border:1px solid #2a2d32;background:#15181c;font-size:11px;margin-bottom:4px}
+  .exp-bar input[type=text]{background:#1b1f24;color:#d4d4d4;border:1px solid #30363d;padding:3px 6px;font:inherit;font-size:11px;width:210px}
+  .exp-status{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:7px 10px;border:1px solid #234433;background:#12221a;color:#d4d4d4;font-size:11px;margin-bottom:4px}
+  .exp-status.err{border-color:#6e2b2b;background:#261414;color:#f85149}
+  .g-item img,.g-item video{width:100%;height:var(--gal-h,140px);object-fit:cover;border:1px solid #222;cursor:pointer}
   .g-foot{display:flex;justify-content:space-between;align-items:center;font-size:10px;color:#8b949e}
 
   #lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.88);z-index:50;align-items:center;justify-content:center;flex-direction:column;gap:8px}
@@ -661,8 +695,16 @@ const dateEl=document.getElementById('jump-date'),mediaBtn=document.getElementBy
 const findEl=document.getElementById('find-in'),matchStat=document.getElementById('match-stat');
 const lbEl=document.getElementById('lb'),lbMedia=document.getElementById('lb-media');
 
-const S={thread:null,contact:'',mediaOnly:false,msgs:[],hasOlder:false,hasNewer:false,
-         findTerm:'',matches:[],matchIdx:-1,highlightId:null,globalTerm:'',sort:'last_ts',dir:'desc'};
+const S={thread:null,contact:'',mediaOnly:false,msgs:[],hasOlder:false,hasNewer:false,startIndex:1,
+         findTerm:'',matches:[],matchIdx:-1,highlightId:null,globalTerm:'',sort:'last_ts',dir:'desc',
+         selMedia:new Map(),expDest:'',expIncludeAll:false,expStatus:null,expBusy:false,galZoom:2,mediaTotal:0};
+const GAL_SIZES=[
+  {min:90,h:80,lbl:'XS'},
+  {min:120,h:110,lbl:'S'},
+  {min:160,h:140,lbl:'M'},
+  {min:220,h:200,lbl:'L'},
+  {min:300,h:270,lbl:'XL'}
+];
 
 const esc=s=>(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function fmtBytes(b){
@@ -670,6 +712,12 @@ function fmtBytes(b){
   const u=['B','KB','MB','GB'];let i=0,v=b;
   while(v>=1024&&i<u.length-1){v/=1024;i++;}
   return (i===0?v:v.toFixed(1))+u[i];
+}
+function fmtBytesExact(b){
+  if(b===null||b===undefined)return 'missing';
+  const exact=`${Number(b).toLocaleString()} bytes`;
+  if(b<1024)return exact;
+  return `${fmtBytes(b)} (${exact})`;
 }
 function fmtDate(ts){
   if(!ts)return '';
@@ -687,16 +735,28 @@ function hiText(text,term,isCurMsg){
   return safe.replace(re,`<mark class="${isCurMsg?'cur':''}">$1</mark>`);
 }
 
-function renderMediaTag(s,inGal){
+function renderMediaTag(s,inGal,sizes,ts){
   const [ct,fn]=s.split('|');
   const src='/media/'+encodeURI(fn);
-  if(ct.startsWith('image/'))return `<img src="${src}" loading="lazy" onclick="openLb('img','${src}')">`;
-  if(ct.startsWith('video/'))return `<video src="${src}" controls preload="metadata"></video>`;
-  return `<a href="${src}" target="_blank" style="color:#58a6ff">${esc(fn)} (${esc(ct)})</a>`;
+  const sz=(sizes&&Object.prototype.hasOwnProperty.call(sizes,fn))?sizes[fn]:null;
+  const szTxt=fmtBytesExact(sz);
+  const meta=`${ct} · ${szTxt}`;
+  const dtTxt=ts?new Date(ts).toLocaleString():'';
+  const lbMeta=esc([dtTxt,fn,meta].filter(Boolean).join(' · ')).replace(/'/g,'&#39;');
+  if(ct.startsWith('image/')){
+    const img=`<img src="${src}" loading="lazy" title="${esc(meta)}" onclick="openLb('img','${src}','${lbMeta}')">`;
+    return inGal?`${img}<div class="m-media-meta">${esc(szTxt)}</div>`:`<div class="m-media">${img}<div class="m-media-meta">${esc(meta)}</div></div>`;
+  }
+  if(ct.startsWith('video/')){
+    const vid=`<video src="${src}" controls preload="metadata" title="${esc(meta)}"></video>`;
+    return inGal?`${vid}<div class="m-media-meta">${esc(szTxt)}</div>`:`<div class="m-media">${vid}<div class="m-media-meta">${esc(meta)}</div></div>`;
+  }
+  return `<div class="m-media"><a href="${src}" target="_blank" style="color:#58a6ff">${esc(fn)} (${esc(ct)})</a><div class="m-media-meta">${esc(szTxt)}</div></div>`;
 }
 
-function openLb(kind,src){
+function openLb(kind,src,metaText){
   lbMedia.innerHTML=kind==='img'?`<img src="${src}">`:`<video src="${src}" controls autoplay></video>`;
+  document.getElementById('lb-bar').textContent=metaText?`${metaText} — Click outside or press Esc to close`:'Click outside or press Esc to close';
   lbEl.classList.add('open');
 }
 lbEl.addEventListener('click',e=>{if(e.target===lbEl)lbEl.classList.remove('open');});
@@ -725,12 +785,12 @@ thEl.addEventListener('click',e=>{
 });
 
 async function selectThread(tk,displayName,el){
-  S.thread=tk;S.contact=displayName;S.mediaOnly=false;S.highlightId=null;
+  S.thread=tk;S.contact=displayName;S.highlightId=null;S.selMedia.clear();S.expStatus=null;
   document.querySelectorAll('.t').forEach(e=>e.classList.remove('act'));
   if(el)el.classList.add('act');
   tbEl.style.display='flex';
-  mediaBtn.classList.remove('on');
-  if(S.globalTerm){
+  mediaBtn.classList.toggle('on',S.mediaOnly);
+  if(S.globalTerm&&!S.mediaOnly){
     findEl.value=S.globalTerm;S.findTerm=S.globalTerm;
     await runFind(true);
   }else{
@@ -741,7 +801,7 @@ async function selectThread(tk,displayName,el){
 
 async function loadWindow(opts={},scrollMode='bottom'){
   if(!S.thread)return;
-  const p=new URLSearchParams({thread:S.thread,limit:'200'});
+  const p=new URLSearchParams({thread:S.thread,limit:S.mediaOnly?'400':'200'});
   if(S.mediaOnly)p.set('media_only','1');
   for(const [k,v] of Object.entries(opts))if(v!==undefined&&v!==null&&v!=='')p.set(k,String(v));
   const data=await fetch('/api/msgs?'+p.toString()).then(x=>x.json());
@@ -750,6 +810,7 @@ async function loadWindow(opts={},scrollMode='bottom'){
   if(opts.before_ts!==undefined){
     S.msgs=[...data.messages,...S.msgs];
     S.hasOlder=data.has_older;
+    if(data.messages.length)S.startIndex=data.start_index||1;
   }else if(opts.after_ts!==undefined){
     S.msgs=[...S.msgs,...data.messages];
     S.hasNewer=data.has_newer;
@@ -757,12 +818,14 @@ async function loadWindow(opts={},scrollMode='bottom'){
     S.msgs=data.messages;
     S.hasOlder=data.has_older;
     S.hasNewer=data.has_newer;
+    S.startIndex=data.start_index||1;
   }
 
   const label=S.contact||S.thread;
   titleEl.textContent=`${label} (${data.total.toLocaleString()} msgs)`;
   titleEl.title=S.thread;
   mediaBtn.textContent=`Media (${data.media_count.toLocaleString()})`;
+  S.mediaTotal=data.media_count||0;
   if(data.min_ts)dateEl.min=new Date(data.min_ts).toISOString().slice(0,10);
   if(data.max_ts)dateEl.max=new Date(data.max_ts).toISOString().slice(0,10);
 
@@ -783,19 +846,60 @@ function renderMsgs(){
   if(!S.msgs.length){
     html+='<div style="color:#7d8590;padding:12px">No messages in this view.</div>';
   }else if(S.mediaOnly){
-    html+='<div class="gal">';
-    for(const m of S.msgs){
+    const selCnt=S.selMedia.size;
+    const gz=GAL_SIZES[S.galZoom]||GAL_SIZES[2];
+    html+=`<div class="exp-bar">
+      <span style="color:#8b949e">Showing <b>${S.msgs.length.toLocaleString()}</b> / ${(S.mediaTotal||S.msgs.length).toLocaleString()}</span>
+      <span class="tb-grp" title="Thumbnail zoom (${gz.min}px)">
+        <button class="btn" onclick="stepGalZoom(-1)" ${S.galZoom<=0?'disabled':''}>−</button>
+        <span style="min-width:24px;text-align:center;color:#8b949e">${gz.lbl}</span>
+        <button class="btn" onclick="stepGalZoom(1)" ${S.galZoom>=GAL_SIZES.length-1?'disabled':''}>+</button>
+      </span>
+      <button class="btn" onclick="selectVisibleMedia()">Select visible</button>
+      <button class="btn" onclick="clearMediaSel()" ${selCnt?'':'disabled'}>Clear (${selCnt})</button>
+      <button class="btn on" onclick="runMediaExport(false)" ${selCnt&&!S.expBusy?'':'disabled'}>Export Selected (${selCnt})</button>
+      <button class="btn" onclick="runMediaExport(true)" ${S.expBusy?'disabled':''}>Export All in Thread</button>
+      <label style="display:flex;align-items:center;gap:4px;color:#8b949e;cursor:pointer">
+        <input type="checkbox" ${S.expIncludeAll?'checked':''} onchange="S.expIncludeAll=this.checked"> Include non-photo/video
+      </label>
+      <label style="display:flex;align-items:center;gap:4px;color:#8b949e;margin-left:auto">
+        Folder: <input type="text" id="exp-dest" value="${esc(S.expDest)}" placeholder="./exports (default)" onchange="S.expDest=this.value.trim()">
+      </label>
+    </div>`;
+    if(S.expStatus){
+      const st=S.expStatus;
+      if(st.error){
+        html+=`<div class="exp-status err">Export error: ${esc(st.error)}</div>`;
+      }else if(st.running){
+        html+=`<div class="exp-status">Exporting media to Google Photos staging folder...</div>`;
+      }else{
+        html+=`<div class="exp-status">
+          <span>Exported <b>${st.exported.toLocaleString()}</b> file${st.exported===1?'':'s'} (${fmtBytesExact(st.total_bytes)}), skipped <b>${st.skipped.toLocaleString()}</b>${st.errors?`, <b>${st.errors}</b> errors`:''} · metadata: ${esc(st.metadata_mode)} → <code>${esc(st.dest_dir)}</code></span>
+          <button class="btn" onclick="revealExportDir()">Reveal in Finder</button>
+        </div>`;
+      }
+    }
+    html+=`<div class="gal-wrap"><div class="gal-gutter" id="gal-gutter"></div><div class="gal" id="gal-grid" style="--gal-min:${gz.min}px;--gal-h:${gz.h}px">`;
+    for(let mi=0;mi<S.msgs.length;mi++){
+      const m=S.msgs[mi];
+      const mIdx=S.startIndex+mi;
       for(const tok of (m.media||'').split(';').filter(Boolean)){
-        html+=`<div class="g-item">${renderMediaTag(tok,true)}
+        const [ct,fn]=tok.split('|');
+        const key=`${m.id}|${fn}`;
+        const isSel=S.selMedia.has(key);
+        const keyAttr=esc(key).replace(/'/g,'&#39;');
+        html+=`<div class="g-item ${isSel?'sel':''}" data-mkey="${esc(key)}" data-midx="${mIdx}">
+          <input type="checkbox" class="g-chk" ${isSel?'checked':''} onclick="event.stopPropagation()" onchange="toggleMediaSel('${keyAttr}',${m.id},'${esc(fn).replace(/'/g,'&#39;')}','${esc(ct).replace(/'/g,'&#39;')}',${m.ts||0},this.checked)">
+          ${renderMediaTag(tok,true,m.media_sizes,m.ts)}
           <div class="g-foot"><span>${new Date(m.ts).toLocaleDateString()}</span>
           <button class="btn" onclick="jumpToContext(${m.id})">Context</button></div></div>`;
       }
     }
-    html+='</div>';
+    html+='</div></div>';
   }else{
     for(const m of S.msgs){
       const isHi=S.highlightId===m.id;
-      const media=(m.media?m.media.split(';').filter(Boolean):[]).map(s=>renderMediaTag(s,false)).join('');
+      const media=(m.media?m.media.split(';').filter(Boolean):[]).map(s=>renderMediaTag(s,false,m.media_sizes,m.ts)).join('');
       const dir=m.direction===2?'OUT':'IN';
       html+=`<div id="msg-${m.id}" class="m ${m.direction===2?'out':''} ${isHi?'hi':''}">
         <div class="meta"><span>${new Date(m.ts).toLocaleString()}</span><span>${dir} #${m.id}</span></div>
@@ -806,13 +910,86 @@ function renderMsgs(){
     html+=`<button class="btn pager" onclick="loadNewer()">▼ Load newer</button>`;
   }
   mnEl.innerHTML=html;
+  if(S.mediaOnly)requestAnimationFrame(updateGalGutter);
 }
+
+function updateGalGutter(){
+  const grid=document.getElementById('gal-grid'),gutter=document.getElementById('gal-gutter');
+  if(!grid||!gutter)return;
+  const items=grid.querySelectorAll('.g-item');
+  if(!items.length){gutter.innerHTML='';return;}
+  const rows=[];
+  let curTop=null,startIdx=null,lastIdx=null;
+  items.forEach(el=>{
+    const top=el.offsetTop;
+    const idx=Number(el.dataset.midx)||1;
+    if(curTop===null||Math.abs(top-curTop)>4){
+      if(curTop!==null)rows.push([curTop,startIdx,lastIdx]);
+      curTop=top;startIdx=idx;
+    }
+    lastIdx=idx;
+  });
+  if(curTop!==null)rows.push([curTop,startIdx,lastIdx]);
+  gutter.style.height=grid.scrollHeight+'px';
+  gutter.innerHTML=rows.map(([top,a,b])=>`<div class="gal-row-idx" style="top:${top+6}px">${a===b?a:`${a}–${b}`}</div>`).join('');
+}
+window.addEventListener('resize',()=>{if(S.mediaOnly)updateGalGutter();});
 
 window.loadOlder=()=>{if(S.msgs.length)loadWindow({before_ts:S.msgs[0].ts,before_id:S.msgs[0].id},'preserve');};
 window.loadNewer=()=>{if(S.msgs.length)loadWindow({after_ts:S.msgs[S.msgs.length-1].ts,after_id:S.msgs[S.msgs.length-1].id},'none');};
 window.jumpToContext=async id=>{
   S.mediaOnly=false;mediaBtn.classList.remove('on');S.highlightId=id;
   await loadWindow({around_id:id},'highlight');
+};
+window.stepGalZoom=delta=>{
+  S.galZoom=Math.max(0,Math.min(GAL_SIZES.length-1,S.galZoom+delta));
+  renderMsgs();
+};
+window.toggleMediaSel=(key,id,rel,ct,ts,checked)=>{
+  if(checked)S.selMedia.set(key,{id,rel,ct,ts});
+  else S.selMedia.delete(key);
+  renderMsgs();
+};
+window.selectVisibleMedia=()=>{
+  for(const m of S.msgs){
+    for(const tok of (m.media||'').split(';').filter(Boolean)){
+      const [ct,fn]=tok.split('|');
+      if(!S.expIncludeAll&&!ct.startsWith('image/')&&!ct.startsWith('video/'))continue;
+      S.selMedia.set(`${m.id}|${fn}`,{id:m.id,rel:fn,ct,ts:m.ts||0});
+    }
+  }
+  renderMsgs();
+};
+window.clearMediaSel=()=>{S.selMedia.clear();renderMsgs();};
+window.runMediaExport=async(allInThread)=>{
+  if(!S.thread||S.expBusy)return;
+  const destInput=document.getElementById('exp-dest');
+  if(destInput)S.expDest=destInput.value.trim();
+  S.expBusy=true;
+  S.expStatus={running:true};
+  renderMsgs();
+  try{
+    const payload={
+      thread:S.thread,
+      label:S.contact||S.thread,
+      items:allInThread?null:Array.from(S.selMedia.values()),
+      dest_base:S.expDest||null,
+      include_all:S.expIncludeAll
+    };
+    const r=await fetch('/api/export_media',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    const data=await r.json();
+    if(!r.ok)throw new Error(data.error||`HTTP ${r.status}`);
+    S.expStatus=data;
+  }catch(e){
+    S.expStatus={error:String(e.message||e)};
+  }finally{
+    S.expBusy=false;
+    renderMsgs();
+  }
+};
+window.revealExportDir=async()=>{
+  if(!S.expStatus||!S.expStatus.dest_dir)return;
+  await fetch('/api/reveal_dir',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:S.expStatus.dest_dir})});
 };
 
 document.getElementById('btn-jump').onclick=()=>{if(dateEl.value)loadWindow({date:dateEl.value},'top');};
@@ -859,564 +1036,8 @@ document.getElementById('btn-next').onclick=()=>stepMatch(1);
 qEl.addEventListener('keydown',e=>{if(e.key==='Enter')loadThreads(qEl.value);});
 document.getElementById('q-clr').onclick=()=>{qEl.value='';loadThreads('');};
 const sortSel=document.getElementById('sort-sel'),sortDirBtn=document.getElementById('sort-dir');
-sortSel.onchange=()=>{S.sort=sortSel.value;if(S.sort==='name'){S.dir='asc';sortDirBtn.textContent='↑';}const tabMsgs=document.getElementById('tab-msgs'),tabStats=document.getElementById('tab-stats'),tabDiet=document.getElementById('tab-diet');
-const msgView=document.getElementById('msg-view'),statsView=document.getElementById('stats-view'),dietView=document.getElementById('diet-view');
-let statsBy='year',statsMetric='media_bytes',statsData=null,dietData=null;
-
-function showTab(which){
-  tabMsgs.classList.toggle('act',which==='msgs');
-  tabStats.classList.toggle('act',which==='stats');
-  tabDiet.classList.toggle('act',which==='diet');
-  msgView.style.display=which==='msgs'?'flex':'none';
-  statsView.style.display=which==='stats'?'flex':'none';
-  dietView.style.display=which==='diet'?'flex':'none';
-  if(which==='stats'&&!statsData)loadStats();
-  if(which==='diet'&&!dietData)loadDiet();
-}
-tabMsgs.onclick=()=>showTab('msgs');
-tabStats.onclick=()=>showTab('stats');
-tabDiet.onclick=()=>showTab('diet');
-
-async function loadStats(by=statsBy){
-  statsBy=by;
-  statsView.innerHTML='<div style="color:#8b949e">Computing archive statistics...</div>';
-  statsData=await fetch('/api/stats?by='+encodeURIComponent(statsBy)).then(x=>x.json());
-  renderStats();
-}
-
-function renderStats(){
-  if(!statsData)return;
-  const t=statsData.totals,buckets=statsData.buckets;
-  const maxVal=Math.max(1,...buckets.map(b=>b[statsMetric]||0));
-  const fmtMetric=(b,m)=>(m.endsWith('bytes')||m.endsWith('avg'))?fmtBytes(b[m]):(b[m]||0).toLocaleString();
-  const span=t.min_ts&&t.max_ts?`${fmtDate(t.min_ts)} - ${fmtDate(t.max_ts)}`:'-';
-
-  let cumMedia=0;
-  const rowsHtml=buckets.map(b=>{
-    cumMedia+=b.media_bytes;
-    const pct=t.media_bytes?(cumMedia/t.media_bytes*100).toFixed(1)+'%':'0%';
-    return `<tr><td>${esc(b.period)}</td><td>${b.thread_cnt.toLocaleString()}</td><td>${b.msg_cnt.toLocaleString()}</td>
-      <td>${fmtBytes(b.msg_bytes)}</td><td>${b.img_cnt.toLocaleString()} (${fmtBytes(b.img_bytes)}, avg ${fmtBytes(b.img_avg)})</td>
-      <td>${b.vid_cnt.toLocaleString()} (${fmtBytes(b.vid_bytes)})</td><td>${fmtBytes(b.media_bytes)}</td><td>${pct}</td></tr>`;
-  }).join('');
-
-  const mkTopRows=list=>list.map(m=>`<tr>
-    <td>${fmtBytes(m.bytes)}</td><td>${fmtDate(m.ts)}</td>
-    <td>${esc(m.contact&&m.contact!=='(Unknown)'?m.contact:m.thread_key)}</td>
-    <td>${esc(m.ct)}</td>
-    <td><button class="btn" onclick="jumpFromStats('${encodeURIComponent(m.thread_key)}',${m.id})">Jump</button></td>
-  </tr>`).join('');
-  const topHtml=mkTopRows(statsData.top_media);
-  const topImgHtml=mkTopRows(statsData.top_images||[]);
-
-  statsView.innerHTML=`
-    <div class="kpi-row">
-      <div class="kpi"><div class="kpi-lbl">Messages</div><div class="kpi-val">${t.msg_cnt.toLocaleString()}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Threads</div><div class="kpi-val">${t.thread_cnt.toLocaleString()}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Text Size</div><div class="kpi-val">${fmtBytes(t.msg_bytes)}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Images</div><div class="kpi-val">${t.img_cnt.toLocaleString()} (${fmtBytes(t.img_bytes)})</div></div>
-      <div class="kpi"><div class="kpi-lbl">Videos</div><div class="kpi-val">${t.vid_cnt.toLocaleString()} (${fmtBytes(t.vid_bytes)})</div></div>
-      <div class="kpi"><div class="kpi-lbl">Total Media</div><div class="kpi-val">${fmtBytes(t.media_bytes)}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Date Span</div><div class="kpi-val" style="font-size:13px">${span}</div></div>
-    </div>
-    <div class="st-bar">
-      <span>Group by:</span>
-      <button class="btn ${statsBy==='year'?'on':''}" onclick="loadStats('year')">Year</button>
-      <button class="btn ${statsBy==='quarter'?'on':''}" onclick="loadStats('quarter')">Quarter</button>
-      <button class="btn ${statsBy==='month'?'on':''}" onclick="loadStats('month')">Month</button>
-      <span style="margin-left:12px">Chart metric:</span>
-      <button class="btn ${statsMetric==='media_bytes'?'on':''}" onclick="statsMetric='media_bytes';renderStats()">Media Size</button>
-      <button class="btn ${statsMetric==='img_avg'?'on':''}" onclick="statsMetric='img_avg';renderStats()">Image Avg</button>
-      <button class="btn ${statsMetric==='img_cnt'?'on':''}" onclick="statsMetric='img_cnt';renderStats()">Image Count</button>
-      <button class="btn ${statsMetric==='img_bytes'?'on':''}" onclick="statsMetric='img_bytes';renderStats()">Image Size</button>
-      <button class="btn ${statsMetric==='vid_cnt'?'on':''}" onclick="statsMetric='vid_cnt';renderStats()">Video Count</button>
-      <button class="btn ${statsMetric==='vid_bytes'?'on':''}" onclick="statsMetric='vid_bytes';renderStats()">Video Size</button>
-      <button class="btn ${statsMetric==='msg_cnt'?'on':''}" onclick="statsMetric='msg_cnt';renderStats()">Messages</button>
-    </div>
-    <div class="chart">${buckets.map(b=>{
-      const w=Math.round((b[statsMetric]||0)/maxVal*100);
-      return `<div class="c-row"><div class="c-lbl">${esc(b.period)}</div><div class="c-track"><div class="c-fill" style="width:${w}%"></div></div><div class="c-val">${fmtMetric(b,statsMetric)}</div></div>`;
-    }).join('')}</div>
-    <table class="st"><thead><tr><th>Period</th><th>Threads</th><th>Messages</th><th>Text Size</th><th>Images (Size, Avg)</th><th>Videos (Size)</th><th>Total Media</th><th>Cum. Media %</th></tr></thead><tbody>${rowsHtml}</tbody></table>
-    <div style="color:#8b949e;margin-top:4px">Top 15 Largest Images</div>
-    <table class="st"><thead><tr><th>Size</th><th>Date</th><th>Thread</th><th>Type</th><th></th></tr></thead><tbody>${topImgHtml}</tbody></table>
-    <div style="color:#8b949e;margin-top:4px">Top 15 Largest Attachments (All)</div>
-    <table class="st"><thead><tr><th>Size</th><th>Date</th><th>Thread</th><th>Type</th><th></th></tr></thead><tbody>${topHtml}</tbody></table>`;
-}
-
-window.jumpFromStats=async(tkEnc,id)=>{
-  showTab('msgs');
-  await selectThread(decodeURIComponent(tkEnc),'',null);
-  await jumpToContext(id);
-};
-
-async function loadDiet(){
-  dietView.innerHTML='<div style="color:#8b949e">Analyzing attachment & message distribution...</div>';
-  dietData=await fetch('/api/diet_analysis').then(x=>x.json());
-  renderDietShell();
-}
-
-function renderDietShell(){
-  if(!dietData)return;
-  const items=dietData.items,totalMedia=items.reduce((a,x)=>a+x[1],0);
-  const totalText=dietData.days.reduce((a,x)=>a+x[2],0);
-  const totalAll=totalMedia+totalText;
-  const vidItems=items.filter(x=>x[2]==='vid'),vidBytes=vidItems.reduce((a,x)=>a+x[1],0);
-  const imgItems=items.filter(x=>x[2]==='img'),imgBytes=imgItems.reduce((a,x)=>a+x[1],0);
-  const othItems=items.filter(x=>x[2]==='oth'),othBytes=othItems.reduce((a,x)=>a+x[1],0);
-  const bigImgs=imgItems.filter(x=>x[1]>512*1024),bigImgBytes=bigImgs.reduce((a,x)=>a+x[1],0);
-  const smallImgs=imgItems.filter(x=>x[1]<=512*1024),smallImgBytes=smallImgs.reduce((a,x)=>a+x[1],0);
-  const sorted=[...items].sort((a,b)=>b[1]-a[1]);
-  const top20=sorted.slice(0,20).reduce((a,x)=>a+x[1],0);
-  const pct=(part,whole)=>whole?(part/whole*100).toFixed(1)+'%':'0.0%';
-
-  const rec=[
-    `Archive composition (raw): ${fmtBytes(totalMedia)} media (${pct(totalMedia,totalAll)}) + ${fmtBytes(totalText)} text (${pct(totalText,totalAll)}). Note: XML export adds ~33% base64 overhead on media (~${fmtBytes(Math.round(totalMedia*1.33+totalText))} XML).`,
-    `Videos: ${vidItems.length.toLocaleString()} files = ${fmtBytes(vidBytes)} (${pct(vidBytes,totalMedia)} of media). Videos are not resampled; use "Max attachment size" or "Drop attachments before" to trim them.`,
-    `Images > 512KB: ${bigImgs.length.toLocaleString()} files = ${fmtBytes(bigImgBytes)} (${pct(bigImgBytes,totalMedia)} of media). Targeted by the "Image resample" slider (--img-max-px / --img-quality).`,
-    `Images ≤ 512KB: ${smallImgs.length.toLocaleString()} files = ${fmtBytes(smallImgBytes)} (${pct(smallImgBytes,totalMedia)} of media). Kept untouched unless dropped by date.`,
-  ];
-  if(othItems.length)rec.push(`Other attachments: ${othItems.length.toLocaleString()} files = ${fmtBytes(othBytes)} (${pct(othBytes,totalMedia)} of media).`);
-  if(totalMedia&&top20/totalMedia>0.25)rec.push(`Concentration: Top 20 largest attachments alone = ${fmtBytes(top20)} (${pct(top20,totalMedia)} of all media).`);
-
-  const minDay=Math.floor(dietData.min_ts/86400000),maxDay=Math.ceil(dietData.max_ts/86400000);
-  dietView.innerHTML=`
-    <div class="sl-box">
-      <div style="color:#fff;font-weight:bold">Strategy Diagnosis</div>
-      ${rec.map(r=>`<div style="color:#d4d4d4">• ${esc(r)}</div>`).join('')}
-    </div>
-    <div class="sl-box">
-      <div style="color:#fff;font-weight:bold">Tradeoff Sliders</div>
-      <div class="sl-row"><label>Max attachment size (MB)</label><input id="sl-mb" type="range" min="1" max="101" value="101"><span class="sl-val" id="v-mb">No limit</span></div>
-      <div class="sl-row"><label>Max video size (MB)</label><input id="sl-vmb" type="range" min="0" max="51" value="51"><span class="sl-val" id="v-vmb">No limit</span></div>
-      <div class="sl-row"><label>Drop attachments before</label><input id="sl-mdate" type="range" min="${minDay}" max="${maxDay}" value="${minDay}"><span class="sl-val" id="v-mdate">Keep all</span></div>
-      <div class="sl-row"><label>Drop messages before</label><input id="sl-msgdate" type="range" min="${minDay}" max="${maxDay}" value="${minDay}"><span class="sl-val" id="v-msgdate">Keep all</span></div>
-      <div class="sl-row"><label>Max image dimension (px)</label><input id="sl-px" type="range" min="0" max="5" value="0"><span class="sl-val" id="v-px">No limit</span></div>
-      <div class="sl-row"><label>Image JPEG quality</label><input id="sl-q" type="range" min="0" max="5" value="0"><span class="sl-val" id="v-q">Original (Off)</span></div>
-      <div class="sl-row"><label>Resample images above (KB)</label><input id="sl-iminkb" type="range" min="0" max="1024" step="64" value="512"><span class="sl-val" id="v-iminkb">512 KB</span></div>
-    </div>
-    <div class="kpi-row" id="diet-kpis"></div>
-    <div style="color:#8b949e">Generated <code>diet.py</code> command:</div>
-    <div class="cmd-box" id="diet-cmd"></div>
-    <div id="diet-delta"></div>
-    <div id="diet-previews"></div>`;
-
-  ['sl-mb','sl-vmb','sl-mdate','sl-msgdate','sl-px','sl-q','sl-iminkb'].forEach(id=>document.getElementById(id).oninput=updateDiet);
-  updateDiet();
-}
-
-function updateDiet(){
-  const mb=Number(document.getElementById('sl-mb').value);
-  const vmb=Number(document.getElementById('sl-vmb').value);
-  const mDay=Number(document.getElementById('sl-mdate').value);
-  const msgDay=Number(document.getElementById('sl-msgdate').value);
-  const pxIdx=Number(document.getElementById('sl-px').value);
-  const qIdx=Number(document.getElementById('sl-q').value);
-  const imgMinKb=Number(document.getElementById('sl-iminkb').value);
-  const minDay=Number(document.getElementById('sl-mdate').min);
-
-  const pxOpts=[null,2048,1600,1200,800,512],pxFactors=[1.0,0.65,0.5,0.35,0.22,0.12];
-  const qOpts=[null,90,80,75,65,50],qFactors=[1.0,0.8,0.6,0.5,0.38,0.28];
-  const maxPx=pxOpts[pxIdx],imgQ=qOpts[qIdx];
-  const resFactor=(pxIdx===0&&qIdx===0)?1.0:Math.max(0.08,pxFactors[pxIdx]*qFactors[qIdx]);
-
-  const maxBytes=mb>100?Infinity:mb*1024*1024;
-  const maxVidBytes=vmb===0?-1:(vmb>50?Infinity:vmb*1024*1024);
-  const minMediaTs=mDay<=minDay?0:mDay*86400000;
-  const minMsgTs=msgDay<=minDay?0:msgDay*86400000;
-
-  document.getElementById('v-mb').textContent=mb>100?'No limit':`${mb} MB`;
-  document.getElementById('v-vmb').textContent=vmb===0?'Drop all':(vmb>50?'No limit':`${vmb} MB`);
-  document.getElementById('v-mdate').textContent=mDay<=minDay?'Keep all':fmtDate(minMediaTs);
-  document.getElementById('v-msgdate').textContent=msgDay<=minDay?'Keep all':fmtDate(minMsgTs);
-  document.getElementById('v-px').textContent=maxPx?`${maxPx} px`:'No limit';
-  document.getElementById('v-q').textContent=imgQ?`Q${imgQ}`:'Original (Off)';
-  document.getElementById('v-iminkb').textContent=`${imgMinKb} KB`;
-
-  let origM=0,keptM=0,keptMCnt=0;
-  let oVidC=0,oVidB=0,kVidC=0,kVidB=0;
-  let oImgBigC=0,oImgBigB=0,kImgBigC=0,kImgBigB=0;
-  let oImgSmC=0,oImgSmB=0,kImgSmC=0,kImgSmB=0;
-  let oOthC=0,oOthB=0,kOthC=0,kOthB=0;
-  for(const [ts,sz,kind] of dietData.items){
-    origM+=sz;
-    const isBigImg=kind==='img'&&sz>imgMinKb*1024;
-    if(kind==='vid'){oVidC++;oVidB+=sz;}
-    else if(isBigImg){oImgBigC++;oImgBigB+=sz;}
-    else if(kind==='img'){oImgSmC++;oImgSmB+=sz;}
-    else{oOthC++;oOthB+=sz;}
-
-    const okSize=sz<=maxBytes&&(kind!=='vid'||sz<=maxVidBytes);
-    if(ts>=minMsgTs&&ts>=minMediaTs&&okSize){
-      keptMCnt++;
-      const newSz=isBigImg?Math.round(sz*resFactor):sz;
-      keptM+=newSz;
-      if(kind==='vid'){kVidC++;kVidB+=newSz;}
-      else if(isBigImg){kImgBigC++;kImgBigB+=newSz;}
-      else if(kind==='img'){kImgSmC++;kImgSmB+=newSz;}
-      else{kOthC++;kOthB+=newSz;}
-    }
-  }
-  let origT=0,keptT=0,origTCnt=0,keptTCnt=0;
-  for(const [dts,cnt,b] of dietData.days){
-    origT+=b;origTCnt+=cnt;
-    if(dts>=minMsgTs){keptT+=b;keptTCnt+=cnt;}
-  }
-  const origAll=origM+origT,keptAll=keptM+keptT;
-  const savedPct=origAll?((origAll-keptAll)/origAll*100).toFixed(1):'0.0';
-
-  document.getElementById('diet-kpis').innerHTML=`
-    <div class="kpi"><div class="kpi-lbl">Original Total</div><div class="kpi-val">${fmtBytes(origAll)}</div></div>
-    <div class="kpi"><div class="kpi-lbl">Projected Total</div><div class="kpi-val">${fmtBytes(keptAll)}</div></div>
-    <div class="kpi"><div class="kpi-lbl">Space Saved</div><div class="kpi-val" style="color:#3fb950">${savedPct}% (${fmtBytes(origAll-keptAll)})</div></div>
-    <div class="kpi"><div class="kpi-lbl">Attachments Kept</div><div class="kpi-val">${keptMCnt.toLocaleString()} / ${dietData.items.length.toLocaleString()}</div></div>
-    <div class="kpi"><div class="kpi-lbl">Messages Kept</div><div class="kpi-val">${keptTCnt.toLocaleString()} / ${origTCnt.toLocaleString()}</div></div>`;
-
-  const args=['python3 diet.py'];
-  if(minMsgTs)args.push(`--min-msg-date ${fmtDate(minMsgTs)}`);
-  if(minMediaTs)args.push(`--min-media-date ${fmtDate(minMediaTs)}`);
-  if(mb<=100)args.push(`--max-media-mb ${mb}`);
-  if(vmb===0)args.push('--drop-videos');
-  else if(vmb<=50)args.push(`--max-video-mb ${vmb}`);
-  if(maxPx)args.push(`--img-max-px ${maxPx}`);
-  if(imgQ)args.push(`--img-quality ${imgQ}`);
-  if((maxPx||imgQ)&&imgMinKb!==512)args.push(`--img-min-kb ${imgMinKb}`);
-  args.push('input.xml output.xml');
-  document.getElementById('diet-cmd').textContent=args.join(' ');
-
-  const dRow=(lbl,oc,ob,kc,kb)=>{
-    const dc=kc-oc,db=kb-ob,dp=ob?((db/ob)*100).toFixed(1)+'%':'0.0%';
-    return `<tr><td>${lbl}</td><td>${oc.toLocaleString()} (${fmtBytes(ob)})</td>
-      <td>${kc.toLocaleString()} (${fmtBytes(kb)})</td>
-      <td style="color:${db<0?'#3fb950':'#8b949e'}">${dc.toLocaleString()} (${db<0?'-':''}${fmtBytes(Math.abs(db))}, ${dp})</td></tr>`;
-  };
-  const oXml=Math.round(origM*1.33+origT),kXml=Math.round(keptM*1.33+keptT);
-  document.getElementById('diet-delta').innerHTML=`
-    <div style="color:#8b949e;margin-bottom:4px">Herd-Analysis Delta</div>
-    <table class="st"><thead><tr><th>Category</th><th>Before</th><th>After</th><th>Delta</th></tr></thead><tbody>
-      ${dRow('Videos',oVidC,oVidB,kVidC,kVidB)}
-      ${dRow(`Images &gt; ${imgMinKb}KB`,oImgBigC,oImgBigB,kImgBigC,kImgBigB)}
-      ${dRow(`Images &le; ${imgMinKb}KB`,oImgSmC,oImgSmB,kImgSmC,kImgSmB)}
-      ${dRow('Other Media',oOthC,oOthB,kOthC,kOthB)}
-      ${dRow('Messages (Text)',origTCnt,origT,keptTCnt,keptT)}
-      ${dRow('Est. XML Export',origTCnt+dietData.items.length,oXml,keptTCnt+keptMCnt,kXml)}
-    </tbody></table>`;
-
-  const samples=(dietData.recent_imgs||[]).filter(([ts,sz])=>ts>=minMsgTs&&ts>=minMediaTs&&sz<=maxBytes&&sz>imgMinKb*1024).slice(0,4);
-  const prevEl=document.getElementById('diet-previews');
-  if(!samples.length||(!maxPx&&!imgQ)){
-    prevEl.innerHTML=`<div style="color:#8b949e">${(!maxPx&&!imgQ)?'Set "Max image dimension" or "Image JPEG quality" to preview Before/After examples.':'No images match the current threshold.'}</div>`;
-    return;
-  }
-  const effQ=imgQ||80,effPx=maxPx||'';
-  prevEl.innerHTML=`<div style="color:#8b949e;margin-bottom:6px">4 Recent Resample Examples (Before / After)</div>
-    <div class="ba-grid">${samples.map(([ts,sz,fn],i)=>{
-      const origUrl=(fn.endsWith('.bin')||fn.endsWith('.heic'))?`/api/resample_preview?fn=${encodeURIComponent(fn)}&orig=1`:'/media/'+encodeURI(fn);
-      const resUrl=`/api/resample_preview?fn=${encodeURIComponent(fn)}&q=${effQ}&max_px=${effPx}`;
-      return `<div class="ba-card">
-        <div style="font-size:11px;color:#d4d4d4">${fmtDate(ts)} · ${esc(fn)}</div>
-        <div class="ba-pair">
-          <div class="ba-side">
-            <div>Before: <b>${fmtBytes(sz)}</b> · <a href="${origUrl}" target="_blank">Open ↗</a></div>
-            <img src="${origUrl}" loading="lazy" onclick="window.open('${origUrl}','_blank')">
-          </div>
-          <div class="ba-side">
-            <div>After: <b id="ba-sz-${i}">...</b> · <a href="${resUrl}" target="_blank">Open ↗</a></div>
-            <img src="${resUrl}" loading="lazy" onclick="window.open('${resUrl}','_blank')">
-          </div>
-        </div>
-      </div>`;
-    }).join('')}</div>`;
-  samples.forEach(([ts,sz,fn],i)=>{
-    const resUrl=`/api/resample_preview?fn=${encodeURIComponent(fn)}&q=${effQ}&max_px=${effPx}`;
-    fetch(resUrl,{method:'HEAD'}).then(r=>{
-      const nb=Number(r.headers.get('Content-Length')||0);
-      const el=document.getElementById('ba-sz-'+i);
-      if(el&&nb)el.textContent=`${fmtBytes(nb)} (-${((sz-nb)/sz*100).toFixed(0)}%)`;
-    }).catch(()=>{});
-  });
-}
-
-loadThreads();};
-sortDirBtn.onclick=()=>{S.dir=S.dir==='desc'?'asc':'desc';sortDirBtn.textContent=S.dir==='desc'?'↓':'↑';const tabMsgs=document.getElementById('tab-msgs'),tabStats=document.getElementById('tab-stats'),tabDiet=document.getElementById('tab-diet');
-const msgView=document.getElementById('msg-view'),statsView=document.getElementById('stats-view'),dietView=document.getElementById('diet-view');
-let statsBy='year',statsMetric='media_bytes',statsData=null,dietData=null;
-
-function showTab(which){
-  tabMsgs.classList.toggle('act',which==='msgs');
-  tabStats.classList.toggle('act',which==='stats');
-  tabDiet.classList.toggle('act',which==='diet');
-  msgView.style.display=which==='msgs'?'flex':'none';
-  statsView.style.display=which==='stats'?'flex':'none';
-  dietView.style.display=which==='diet'?'flex':'none';
-  if(which==='stats'&&!statsData)loadStats();
-  if(which==='diet'&&!dietData)loadDiet();
-}
-tabMsgs.onclick=()=>showTab('msgs');
-tabStats.onclick=()=>showTab('stats');
-tabDiet.onclick=()=>showTab('diet');
-
-async function loadStats(by=statsBy){
-  statsBy=by;
-  statsView.innerHTML='<div style="color:#8b949e">Computing archive statistics...</div>';
-  statsData=await fetch('/api/stats?by='+encodeURIComponent(statsBy)).then(x=>x.json());
-  renderStats();
-}
-
-function renderStats(){
-  if(!statsData)return;
-  const t=statsData.totals,buckets=statsData.buckets;
-  const maxVal=Math.max(1,...buckets.map(b=>b[statsMetric]||0));
-  const fmtMetric=(b,m)=>(m.endsWith('bytes')||m.endsWith('avg'))?fmtBytes(b[m]):(b[m]||0).toLocaleString();
-  const span=t.min_ts&&t.max_ts?`${fmtDate(t.min_ts)} - ${fmtDate(t.max_ts)}`:'-';
-
-  let cumMedia=0;
-  const rowsHtml=buckets.map(b=>{
-    cumMedia+=b.media_bytes;
-    const pct=t.media_bytes?(cumMedia/t.media_bytes*100).toFixed(1)+'%':'0%';
-    return `<tr><td>${esc(b.period)}</td><td>${b.thread_cnt.toLocaleString()}</td><td>${b.msg_cnt.toLocaleString()}</td>
-      <td>${fmtBytes(b.msg_bytes)}</td><td>${b.img_cnt.toLocaleString()} (${fmtBytes(b.img_bytes)}, avg ${fmtBytes(b.img_avg)})</td>
-      <td>${b.vid_cnt.toLocaleString()} (${fmtBytes(b.vid_bytes)})</td><td>${fmtBytes(b.media_bytes)}</td><td>${pct}</td></tr>`;
-  }).join('');
-
-  const mkTopRows=list=>list.map(m=>`<tr>
-    <td>${fmtBytes(m.bytes)}</td><td>${fmtDate(m.ts)}</td>
-    <td>${esc(m.contact&&m.contact!=='(Unknown)'?m.contact:m.thread_key)}</td>
-    <td>${esc(m.ct)}</td>
-    <td><button class="btn" onclick="jumpFromStats('${encodeURIComponent(m.thread_key)}',${m.id})">Jump</button></td>
-  </tr>`).join('');
-  const topHtml=mkTopRows(statsData.top_media);
-  const topImgHtml=mkTopRows(statsData.top_images||[]);
-
-  statsView.innerHTML=`
-    <div class="kpi-row">
-      <div class="kpi"><div class="kpi-lbl">Messages</div><div class="kpi-val">${t.msg_cnt.toLocaleString()}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Threads</div><div class="kpi-val">${t.thread_cnt.toLocaleString()}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Text Size</div><div class="kpi-val">${fmtBytes(t.msg_bytes)}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Images</div><div class="kpi-val">${t.img_cnt.toLocaleString()} (${fmtBytes(t.img_bytes)})</div></div>
-      <div class="kpi"><div class="kpi-lbl">Videos</div><div class="kpi-val">${t.vid_cnt.toLocaleString()} (${fmtBytes(t.vid_bytes)})</div></div>
-      <div class="kpi"><div class="kpi-lbl">Total Media</div><div class="kpi-val">${fmtBytes(t.media_bytes)}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Date Span</div><div class="kpi-val" style="font-size:13px">${span}</div></div>
-    </div>
-    <div class="st-bar">
-      <span>Group by:</span>
-      <button class="btn ${statsBy==='year'?'on':''}" onclick="loadStats('year')">Year</button>
-      <button class="btn ${statsBy==='quarter'?'on':''}" onclick="loadStats('quarter')">Quarter</button>
-      <button class="btn ${statsBy==='month'?'on':''}" onclick="loadStats('month')">Month</button>
-      <span style="margin-left:12px">Chart metric:</span>
-      <button class="btn ${statsMetric==='media_bytes'?'on':''}" onclick="statsMetric='media_bytes';renderStats()">Media Size</button>
-      <button class="btn ${statsMetric==='img_avg'?'on':''}" onclick="statsMetric='img_avg';renderStats()">Image Avg</button>
-      <button class="btn ${statsMetric==='img_cnt'?'on':''}" onclick="statsMetric='img_cnt';renderStats()">Image Count</button>
-      <button class="btn ${statsMetric==='img_bytes'?'on':''}" onclick="statsMetric='img_bytes';renderStats()">Image Size</button>
-      <button class="btn ${statsMetric==='vid_cnt'?'on':''}" onclick="statsMetric='vid_cnt';renderStats()">Video Count</button>
-      <button class="btn ${statsMetric==='vid_bytes'?'on':''}" onclick="statsMetric='vid_bytes';renderStats()">Video Size</button>
-      <button class="btn ${statsMetric==='msg_cnt'?'on':''}" onclick="statsMetric='msg_cnt';renderStats()">Messages</button>
-    </div>
-    <div class="chart">${buckets.map(b=>{
-      const w=Math.round((b[statsMetric]||0)/maxVal*100);
-      return `<div class="c-row"><div class="c-lbl">${esc(b.period)}</div><div class="c-track"><div class="c-fill" style="width:${w}%"></div></div><div class="c-val">${fmtMetric(b,statsMetric)}</div></div>`;
-    }).join('')}</div>
-    <table class="st"><thead><tr><th>Period</th><th>Threads</th><th>Messages</th><th>Text Size</th><th>Images (Size, Avg)</th><th>Videos (Size)</th><th>Total Media</th><th>Cum. Media %</th></tr></thead><tbody>${rowsHtml}</tbody></table>
-    <div style="color:#8b949e;margin-top:4px">Top 15 Largest Images</div>
-    <table class="st"><thead><tr><th>Size</th><th>Date</th><th>Thread</th><th>Type</th><th></th></tr></thead><tbody>${topImgHtml}</tbody></table>
-    <div style="color:#8b949e;margin-top:4px">Top 15 Largest Attachments (All)</div>
-    <table class="st"><thead><tr><th>Size</th><th>Date</th><th>Thread</th><th>Type</th><th></th></tr></thead><tbody>${topHtml}</tbody></table>`;
-}
-
-window.jumpFromStats=async(tkEnc,id)=>{
-  showTab('msgs');
-  await selectThread(decodeURIComponent(tkEnc),'',null);
-  await jumpToContext(id);
-};
-
-async function loadDiet(){
-  dietView.innerHTML='<div style="color:#8b949e">Analyzing attachment & message distribution...</div>';
-  dietData=await fetch('/api/diet_analysis').then(x=>x.json());
-  renderDietShell();
-}
-
-function renderDietShell(){
-  if(!dietData)return;
-  const items=dietData.items,totalMedia=items.reduce((a,x)=>a+x[1],0);
-  const totalText=dietData.days.reduce((a,x)=>a+x[2],0);
-  const totalAll=totalMedia+totalText;
-  const vidItems=items.filter(x=>x[2]==='vid'),vidBytes=vidItems.reduce((a,x)=>a+x[1],0);
-  const imgItems=items.filter(x=>x[2]==='img'),imgBytes=imgItems.reduce((a,x)=>a+x[1],0);
-  const othItems=items.filter(x=>x[2]==='oth'),othBytes=othItems.reduce((a,x)=>a+x[1],0);
-  const bigImgs=imgItems.filter(x=>x[1]>512*1024),bigImgBytes=bigImgs.reduce((a,x)=>a+x[1],0);
-  const smallImgs=imgItems.filter(x=>x[1]<=512*1024),smallImgBytes=smallImgs.reduce((a,x)=>a+x[1],0);
-  const sorted=[...items].sort((a,b)=>b[1]-a[1]);
-  const top20=sorted.slice(0,20).reduce((a,x)=>a+x[1],0);
-  const pct=(part,whole)=>whole?(part/whole*100).toFixed(1)+'%':'0.0%';
-
-  const rec=[
-    `Archive composition (raw): ${fmtBytes(totalMedia)} media (${pct(totalMedia,totalAll)}) + ${fmtBytes(totalText)} text (${pct(totalText,totalAll)}). Note: XML export adds ~33% base64 overhead on media (~${fmtBytes(Math.round(totalMedia*1.33+totalText))} XML).`,
-    `Videos: ${vidItems.length.toLocaleString()} files = ${fmtBytes(vidBytes)} (${pct(vidBytes,totalMedia)} of media). Videos are not resampled; use "Max attachment size" or "Drop attachments before" to trim them.`,
-    `Images > 512KB: ${bigImgs.length.toLocaleString()} files = ${fmtBytes(bigImgBytes)} (${pct(bigImgBytes,totalMedia)} of media). Targeted by the "Image resample" slider (--img-max-px / --img-quality).`,
-    `Images ≤ 512KB: ${smallImgs.length.toLocaleString()} files = ${fmtBytes(smallImgBytes)} (${pct(smallImgBytes,totalMedia)} of media). Kept untouched unless dropped by date.`,
-  ];
-  if(othItems.length)rec.push(`Other attachments: ${othItems.length.toLocaleString()} files = ${fmtBytes(othBytes)} (${pct(othBytes,totalMedia)} of media).`);
-  if(totalMedia&&top20/totalMedia>0.25)rec.push(`Concentration: Top 20 largest attachments alone = ${fmtBytes(top20)} (${pct(top20,totalMedia)} of all media).`);
-
-  const minDay=Math.floor(dietData.min_ts/86400000),maxDay=Math.ceil(dietData.max_ts/86400000);
-  dietView.innerHTML=`
-    <div class="sl-box">
-      <div style="color:#fff;font-weight:bold">Strategy Diagnosis</div>
-      ${rec.map(r=>`<div style="color:#d4d4d4">• ${esc(r)}</div>`).join('')}
-    </div>
-    <div class="sl-box">
-      <div style="color:#fff;font-weight:bold">Tradeoff Sliders</div>
-      <div class="sl-row"><label>Max attachment size (MB)</label><input id="sl-mb" type="range" min="1" max="101" value="101"><span class="sl-val" id="v-mb">No limit</span></div>
-      <div class="sl-row"><label>Max video size (MB)</label><input id="sl-vmb" type="range" min="0" max="51" value="51"><span class="sl-val" id="v-vmb">No limit</span></div>
-      <div class="sl-row"><label>Drop attachments before</label><input id="sl-mdate" type="range" min="${minDay}" max="${maxDay}" value="${minDay}"><span class="sl-val" id="v-mdate">Keep all</span></div>
-      <div class="sl-row"><label>Drop messages before</label><input id="sl-msgdate" type="range" min="${minDay}" max="${maxDay}" value="${minDay}"><span class="sl-val" id="v-msgdate">Keep all</span></div>
-      <div class="sl-row"><label>Max image dimension (px)</label><input id="sl-px" type="range" min="0" max="5" value="0"><span class="sl-val" id="v-px">No limit</span></div>
-      <div class="sl-row"><label>Image JPEG quality</label><input id="sl-q" type="range" min="0" max="5" value="0"><span class="sl-val" id="v-q">Original (Off)</span></div>
-      <div class="sl-row"><label>Resample images above (KB)</label><input id="sl-iminkb" type="range" min="0" max="1024" step="64" value="512"><span class="sl-val" id="v-iminkb">512 KB</span></div>
-    </div>
-    <div class="kpi-row" id="diet-kpis"></div>
-    <div style="color:#8b949e">Generated <code>diet.py</code> command:</div>
-    <div class="cmd-box" id="diet-cmd"></div>
-    <div id="diet-delta"></div>
-    <div id="diet-previews"></div>`;
-
-  ['sl-mb','sl-vmb','sl-mdate','sl-msgdate','sl-px','sl-q','sl-iminkb'].forEach(id=>document.getElementById(id).oninput=updateDiet);
-  updateDiet();
-}
-
-function updateDiet(){
-  const mb=Number(document.getElementById('sl-mb').value);
-  const vmb=Number(document.getElementById('sl-vmb').value);
-  const mDay=Number(document.getElementById('sl-mdate').value);
-  const msgDay=Number(document.getElementById('sl-msgdate').value);
-  const pxIdx=Number(document.getElementById('sl-px').value);
-  const qIdx=Number(document.getElementById('sl-q').value);
-  const imgMinKb=Number(document.getElementById('sl-iminkb').value);
-  const minDay=Number(document.getElementById('sl-mdate').min);
-
-  const pxOpts=[null,2048,1600,1200,800,512],pxFactors=[1.0,0.65,0.5,0.35,0.22,0.12];
-  const qOpts=[null,90,80,75,65,50],qFactors=[1.0,0.8,0.6,0.5,0.38,0.28];
-  const maxPx=pxOpts[pxIdx],imgQ=qOpts[qIdx];
-  const resFactor=(pxIdx===0&&qIdx===0)?1.0:Math.max(0.08,pxFactors[pxIdx]*qFactors[qIdx]);
-
-  const maxBytes=mb>100?Infinity:mb*1024*1024;
-  const maxVidBytes=vmb===0?-1:(vmb>50?Infinity:vmb*1024*1024);
-  const minMediaTs=mDay<=minDay?0:mDay*86400000;
-  const minMsgTs=msgDay<=minDay?0:msgDay*86400000;
-
-  document.getElementById('v-mb').textContent=mb>100?'No limit':`${mb} MB`;
-  document.getElementById('v-vmb').textContent=vmb===0?'Drop all':(vmb>50?'No limit':`${vmb} MB`);
-  document.getElementById('v-mdate').textContent=mDay<=minDay?'Keep all':fmtDate(minMediaTs);
-  document.getElementById('v-msgdate').textContent=msgDay<=minDay?'Keep all':fmtDate(minMsgTs);
-  document.getElementById('v-px').textContent=maxPx?`${maxPx} px`:'No limit';
-  document.getElementById('v-q').textContent=imgQ?`Q${imgQ}`:'Original (Off)';
-  document.getElementById('v-iminkb').textContent=`${imgMinKb} KB`;
-
-  let origM=0,keptM=0,keptMCnt=0;
-  let oVidC=0,oVidB=0,kVidC=0,kVidB=0;
-  let oImgBigC=0,oImgBigB=0,kImgBigC=0,kImgBigB=0;
-  let oImgSmC=0,oImgSmB=0,kImgSmC=0,kImgSmB=0;
-  let oOthC=0,oOthB=0,kOthC=0,kOthB=0;
-  for(const [ts,sz,kind] of dietData.items){
-    origM+=sz;
-    const isBigImg=kind==='img'&&sz>imgMinKb*1024;
-    if(kind==='vid'){oVidC++;oVidB+=sz;}
-    else if(isBigImg){oImgBigC++;oImgBigB+=sz;}
-    else if(kind==='img'){oImgSmC++;oImgSmB+=sz;}
-    else{oOthC++;oOthB+=sz;}
-
-    const okSize=sz<=maxBytes&&(kind!=='vid'||sz<=maxVidBytes);
-    if(ts>=minMsgTs&&ts>=minMediaTs&&okSize){
-      keptMCnt++;
-      const newSz=isBigImg?Math.round(sz*resFactor):sz;
-      keptM+=newSz;
-      if(kind==='vid'){kVidC++;kVidB+=newSz;}
-      else if(isBigImg){kImgBigC++;kImgBigB+=newSz;}
-      else if(kind==='img'){kImgSmC++;kImgSmB+=newSz;}
-      else{kOthC++;kOthB+=newSz;}
-    }
-  }
-  let origT=0,keptT=0,origTCnt=0,keptTCnt=0;
-  for(const [dts,cnt,b] of dietData.days){
-    origT+=b;origTCnt+=cnt;
-    if(dts>=minMsgTs){keptT+=b;keptTCnt+=cnt;}
-  }
-  const origAll=origM+origT,keptAll=keptM+keptT;
-  const savedPct=origAll?((origAll-keptAll)/origAll*100).toFixed(1):'0.0';
-
-  document.getElementById('diet-kpis').innerHTML=`
-    <div class="kpi"><div class="kpi-lbl">Original Total</div><div class="kpi-val">${fmtBytes(origAll)}</div></div>
-    <div class="kpi"><div class="kpi-lbl">Projected Total</div><div class="kpi-val">${fmtBytes(keptAll)}</div></div>
-    <div class="kpi"><div class="kpi-lbl">Space Saved</div><div class="kpi-val" style="color:#3fb950">${savedPct}% (${fmtBytes(origAll-keptAll)})</div></div>
-    <div class="kpi"><div class="kpi-lbl">Attachments Kept</div><div class="kpi-val">${keptMCnt.toLocaleString()} / ${dietData.items.length.toLocaleString()}</div></div>
-    <div class="kpi"><div class="kpi-lbl">Messages Kept</div><div class="kpi-val">${keptTCnt.toLocaleString()} / ${origTCnt.toLocaleString()}</div></div>`;
-
-  const args=['python3 diet.py'];
-  if(minMsgTs)args.push(`--min-msg-date ${fmtDate(minMsgTs)}`);
-  if(minMediaTs)args.push(`--min-media-date ${fmtDate(minMediaTs)}`);
-  if(mb<=100)args.push(`--max-media-mb ${mb}`);
-  if(vmb===0)args.push('--drop-videos');
-  else if(vmb<=50)args.push(`--max-video-mb ${vmb}`);
-  if(maxPx)args.push(`--img-max-px ${maxPx}`);
-  if(imgQ)args.push(`--img-quality ${imgQ}`);
-  if((maxPx||imgQ)&&imgMinKb!==512)args.push(`--img-min-kb ${imgMinKb}`);
-  args.push('input.xml output.xml');
-  document.getElementById('diet-cmd').textContent=args.join(' ');
-
-  const dRow=(lbl,oc,ob,kc,kb)=>{
-    const dc=kc-oc,db=kb-ob,dp=ob?((db/ob)*100).toFixed(1)+'%':'0.0%';
-    return `<tr><td>${lbl}</td><td>${oc.toLocaleString()} (${fmtBytes(ob)})</td>
-      <td>${kc.toLocaleString()} (${fmtBytes(kb)})</td>
-      <td style="color:${db<0?'#3fb950':'#8b949e'}">${dc.toLocaleString()} (${db<0?'-':''}${fmtBytes(Math.abs(db))}, ${dp})</td></tr>`;
-  };
-  const oXml=Math.round(origM*1.33+origT),kXml=Math.round(keptM*1.33+keptT);
-  document.getElementById('diet-delta').innerHTML=`
-    <div style="color:#8b949e;margin-bottom:4px">Herd-Analysis Delta</div>
-    <table class="st"><thead><tr><th>Category</th><th>Before</th><th>After</th><th>Delta</th></tr></thead><tbody>
-      ${dRow('Videos',oVidC,oVidB,kVidC,kVidB)}
-      ${dRow(`Images &gt; ${imgMinKb}KB`,oImgBigC,oImgBigB,kImgBigC,kImgBigB)}
-      ${dRow(`Images &le; ${imgMinKb}KB`,oImgSmC,oImgSmB,kImgSmC,kImgSmB)}
-      ${dRow('Other Media',oOthC,oOthB,kOthC,kOthB)}
-      ${dRow('Messages (Text)',origTCnt,origT,keptTCnt,keptT)}
-      ${dRow('Est. XML Export',origTCnt+dietData.items.length,oXml,keptTCnt+keptMCnt,kXml)}
-    </tbody></table>`;
-
-  const samples=(dietData.recent_imgs||[]).filter(([ts,sz])=>ts>=minMsgTs&&ts>=minMediaTs&&sz<=maxBytes&&sz>imgMinKb*1024).slice(0,4);
-  const prevEl=document.getElementById('diet-previews');
-  if(!samples.length||(!maxPx&&!imgQ)){
-    prevEl.innerHTML=`<div style="color:#8b949e">${(!maxPx&&!imgQ)?'Set "Max image dimension" or "Image JPEG quality" to preview Before/After examples.':'No images match the current threshold.'}</div>`;
-    return;
-  }
-  const effQ=imgQ||80,effPx=maxPx||'';
-  prevEl.innerHTML=`<div style="color:#8b949e;margin-bottom:6px">4 Recent Resample Examples (Before / After)</div>
-    <div class="ba-grid">${samples.map(([ts,sz,fn],i)=>{
-      const origUrl=(fn.endsWith('.bin')||fn.endsWith('.heic'))?`/api/resample_preview?fn=${encodeURIComponent(fn)}&orig=1`:'/media/'+encodeURI(fn);
-      const resUrl=`/api/resample_preview?fn=${encodeURIComponent(fn)}&q=${effQ}&max_px=${effPx}`;
-      return `<div class="ba-card">
-        <div style="font-size:11px;color:#d4d4d4">${fmtDate(ts)} · ${esc(fn)}</div>
-        <div class="ba-pair">
-          <div class="ba-side">
-            <div>Before: <b>${fmtBytes(sz)}</b> · <a href="${origUrl}" target="_blank">Open ↗</a></div>
-            <img src="${origUrl}" loading="lazy" onclick="window.open('${origUrl}','_blank')">
-          </div>
-          <div class="ba-side">
-            <div>After: <b id="ba-sz-${i}">...</b> · <a href="${resUrl}" target="_blank">Open ↗</a></div>
-            <img src="${resUrl}" loading="lazy" onclick="window.open('${resUrl}','_blank')">
-          </div>
-        </div>
-      </div>`;
-    }).join('')}</div>`;
-  samples.forEach(([ts,sz,fn],i)=>{
-    const resUrl=`/api/resample_preview?fn=${encodeURIComponent(fn)}&q=${effQ}&max_px=${effPx}`;
-    fetch(resUrl,{method:'HEAD'}).then(r=>{
-      const nb=Number(r.headers.get('Content-Length')||0);
-      const el=document.getElementById('ba-sz-'+i);
-      if(el&&nb)el.textContent=`${fmtBytes(nb)} (-${((sz-nb)/sz*100).toFixed(0)}%)`;
-    }).catch(()=>{});
-  });
-}
-
-loadThreads();};
+sortSel.onchange=()=>{S.sort=sortSel.value;if(S.sort==='name'){S.dir='asc';sortDirBtn.textContent='↑';}loadThreads();};
+sortDirBtn.onclick=()=>{S.dir=S.dir==='desc'?'asc':'desc';sortDirBtn.textContent=S.dir==='desc'?'↓':'↑';loadThreads();};
 
 document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){
@@ -1457,7 +1078,7 @@ function renderStats(){
   if(!statsData)return;
   const t=statsData.totals,buckets=statsData.buckets;
   const maxVal=Math.max(1,...buckets.map(b=>b[statsMetric]||0));
-  const fmtMetric=(b,m)=>(m.endsWith('bytes')||m.endsWith('avg'))?fmtBytes(b[m]):(b[m]||0).toLocaleString();
+  const fmtMetric=(b,m)=>(m.endsWith('bytes')||m.endsWith('avg'))?fmtBytesExact(b[m]):(b[m]||0).toLocaleString();
   const span=t.min_ts&&t.max_ts?`${fmtDate(t.min_ts)} - ${fmtDate(t.max_ts)}`:'-';
 
   let cumMedia=0;
@@ -1465,12 +1086,12 @@ function renderStats(){
     cumMedia+=b.media_bytes;
     const pct=t.media_bytes?(cumMedia/t.media_bytes*100).toFixed(1)+'%':'0%';
     return `<tr><td>${esc(b.period)}</td><td>${b.thread_cnt.toLocaleString()}</td><td>${b.msg_cnt.toLocaleString()}</td>
-      <td>${fmtBytes(b.msg_bytes)}</td><td>${b.img_cnt.toLocaleString()} (${fmtBytes(b.img_bytes)}, avg ${fmtBytes(b.img_avg)})</td>
-      <td>${b.vid_cnt.toLocaleString()} (${fmtBytes(b.vid_bytes)})</td><td>${fmtBytes(b.media_bytes)}</td><td>${pct}</td></tr>`;
+      <td>${fmtBytesExact(b.msg_bytes)}</td><td>${b.img_cnt.toLocaleString()} (${fmtBytesExact(b.img_bytes)}, avg ${fmtBytesExact(b.img_avg)})</td>
+      <td>${b.vid_cnt.toLocaleString()} (${fmtBytesExact(b.vid_bytes)})</td><td>${fmtBytesExact(b.media_bytes)}</td><td>${pct}</td></tr>`;
   }).join('');
 
   const mkTopRows=list=>list.map(m=>`<tr>
-    <td>${fmtBytes(m.bytes)}</td><td>${fmtDate(m.ts)}</td>
+    <td>${fmtBytesExact(m.bytes)}</td><td>${fmtDate(m.ts)}</td>
     <td>${esc(m.contact&&m.contact!=='(Unknown)'?m.contact:m.thread_key)}</td>
     <td>${esc(m.ct)}</td>
     <td><button class="btn" onclick="jumpFromStats('${encodeURIComponent(m.thread_key)}',${m.id})">Jump</button></td>
@@ -1482,10 +1103,10 @@ function renderStats(){
     <div class="kpi-row">
       <div class="kpi"><div class="kpi-lbl">Messages</div><div class="kpi-val">${t.msg_cnt.toLocaleString()}</div></div>
       <div class="kpi"><div class="kpi-lbl">Threads</div><div class="kpi-val">${t.thread_cnt.toLocaleString()}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Text Size</div><div class="kpi-val">${fmtBytes(t.msg_bytes)}</div></div>
-      <div class="kpi"><div class="kpi-lbl">Images</div><div class="kpi-val">${t.img_cnt.toLocaleString()} (${fmtBytes(t.img_bytes)})</div></div>
-      <div class="kpi"><div class="kpi-lbl">Videos</div><div class="kpi-val">${t.vid_cnt.toLocaleString()} (${fmtBytes(t.vid_bytes)})</div></div>
-      <div class="kpi"><div class="kpi-lbl">Total Media</div><div class="kpi-val">${fmtBytes(t.media_bytes)}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Text Size</div><div class="kpi-val">${fmtBytesExact(t.msg_bytes)}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Images</div><div class="kpi-val">${t.img_cnt.toLocaleString()} (${fmtBytesExact(t.img_bytes)})</div></div>
+      <div class="kpi"><div class="kpi-lbl">Videos</div><div class="kpi-val">${t.vid_cnt.toLocaleString()} (${fmtBytesExact(t.vid_bytes)})</div></div>
+      <div class="kpi"><div class="kpi-lbl">Total Media</div><div class="kpi-val">${fmtBytesExact(t.media_bytes)}</div></div>
       <div class="kpi"><div class="kpi-lbl">Date Span</div><div class="kpi-val" style="font-size:13px">${span}</div></div>
     </div>
     <div class="st-bar">
@@ -1540,13 +1161,13 @@ function renderDietShell(){
   const pct=(part,whole)=>whole?(part/whole*100).toFixed(1)+'%':'0.0%';
 
   const rec=[
-    `Archive composition (raw): ${fmtBytes(totalMedia)} media (${pct(totalMedia,totalAll)}) + ${fmtBytes(totalText)} text (${pct(totalText,totalAll)}). Note: XML export adds ~33% base64 overhead on media (~${fmtBytes(Math.round(totalMedia*1.33+totalText))} XML).`,
-    `Videos: ${vidItems.length.toLocaleString()} files = ${fmtBytes(vidBytes)} (${pct(vidBytes,totalMedia)} of media). Videos are not resampled; use "Max attachment size" or "Drop attachments before" to trim them.`,
-    `Images > 512KB: ${bigImgs.length.toLocaleString()} files = ${fmtBytes(bigImgBytes)} (${pct(bigImgBytes,totalMedia)} of media). Targeted by the "Image resample" slider (--img-max-px / --img-quality).`,
-    `Images ≤ 512KB: ${smallImgs.length.toLocaleString()} files = ${fmtBytes(smallImgBytes)} (${pct(smallImgBytes,totalMedia)} of media). Kept untouched unless dropped by date.`,
+    `Archive composition (raw): ${fmtBytesExact(totalMedia)} media (${pct(totalMedia,totalAll)}) + ${fmtBytesExact(totalText)} text (${pct(totalText,totalAll)}). Note: XML export adds ~33% base64 overhead on media (~${fmtBytesExact(Math.round(totalMedia*1.33+totalText))} XML).`,
+    `Videos: ${vidItems.length.toLocaleString()} files = ${fmtBytesExact(vidBytes)} (${pct(vidBytes,totalMedia)} of media). Videos are not resampled; use "Max attachment size" or "Drop attachments before" to trim them.`,
+    `Images > 512KB: ${bigImgs.length.toLocaleString()} files = ${fmtBytesExact(bigImgBytes)} (${pct(bigImgBytes,totalMedia)} of media). Targeted by the "Image resample" slider (--img-max-px / --img-quality).`,
+    `Images ≤ 512KB: ${smallImgs.length.toLocaleString()} files = ${fmtBytesExact(smallImgBytes)} (${pct(smallImgBytes,totalMedia)} of media). Kept untouched unless dropped by date.`,
   ];
-  if(othItems.length)rec.push(`Other attachments: ${othItems.length.toLocaleString()} files = ${fmtBytes(othBytes)} (${pct(othBytes,totalMedia)} of media).`);
-  if(totalMedia&&top20/totalMedia>0.25)rec.push(`Concentration: Top 20 largest attachments alone = ${fmtBytes(top20)} (${pct(top20,totalMedia)} of all media).`);
+  if(othItems.length)rec.push(`Other attachments: ${othItems.length.toLocaleString()} files = ${fmtBytesExact(othBytes)} (${pct(othBytes,totalMedia)} of media).`);
+  if(totalMedia&&top20/totalMedia>0.25)rec.push(`Concentration: Top 20 largest attachments alone = ${fmtBytesExact(top20)} (${pct(top20,totalMedia)} of all media).`);
 
   const minDay=Math.floor(dietData.min_ts/86400000),maxDay=Math.ceil(dietData.max_ts/86400000);
   dietView.innerHTML=`
@@ -1635,9 +1256,9 @@ function updateDiet(){
   const savedPct=origAll?((origAll-keptAll)/origAll*100).toFixed(1):'0.0';
 
   document.getElementById('diet-kpis').innerHTML=`
-    <div class="kpi"><div class="kpi-lbl">Original Total</div><div class="kpi-val">${fmtBytes(origAll)}</div></div>
-    <div class="kpi"><div class="kpi-lbl">Projected Total</div><div class="kpi-val">${fmtBytes(keptAll)}</div></div>
-    <div class="kpi"><div class="kpi-lbl">Space Saved</div><div class="kpi-val" style="color:#3fb950">${savedPct}% (${fmtBytes(origAll-keptAll)})</div></div>
+    <div class="kpi"><div class="kpi-lbl">Original Total</div><div class="kpi-val">${fmtBytesExact(origAll)}</div></div>
+    <div class="kpi"><div class="kpi-lbl">Projected Total</div><div class="kpi-val">${fmtBytesExact(keptAll)}</div></div>
+    <div class="kpi"><div class="kpi-lbl">Space Saved</div><div class="kpi-val" style="color:#3fb950">${savedPct}% (${fmtBytesExact(origAll-keptAll)})</div></div>
     <div class="kpi"><div class="kpi-lbl">Attachments Kept</div><div class="kpi-val">${keptMCnt.toLocaleString()} / ${dietData.items.length.toLocaleString()}</div></div>
     <div class="kpi"><div class="kpi-lbl">Messages Kept</div><div class="kpi-val">${keptTCnt.toLocaleString()} / ${origTCnt.toLocaleString()}</div></div>`;
 
@@ -1655,9 +1276,9 @@ function updateDiet(){
 
   const dRow=(lbl,oc,ob,kc,kb)=>{
     const dc=kc-oc,db=kb-ob,dp=ob?((db/ob)*100).toFixed(1)+'%':'0.0%';
-    return `<tr><td>${lbl}</td><td>${oc.toLocaleString()} (${fmtBytes(ob)})</td>
-      <td>${kc.toLocaleString()} (${fmtBytes(kb)})</td>
-      <td style="color:${db<0?'#3fb950':'#8b949e'}">${dc.toLocaleString()} (${db<0?'-':''}${fmtBytes(Math.abs(db))}, ${dp})</td></tr>`;
+    return `<tr><td>${lbl}</td><td>${oc.toLocaleString()} (${fmtBytesExact(ob)})</td>
+      <td>${kc.toLocaleString()} (${fmtBytesExact(kb)})</td>
+      <td style="color:${db<0?'#3fb950':'#8b949e'}">${dc.toLocaleString()} (${db<0?'-':''}${fmtBytesExact(Math.abs(db))}, ${dp})</td></tr>`;
   };
   const oXml=Math.round(origM*1.33+origT),kXml=Math.round(keptM*1.33+keptT);
   document.getElementById('diet-delta').innerHTML=`
@@ -1686,7 +1307,7 @@ function updateDiet(){
         <div style="font-size:11px;color:#d4d4d4">${fmtDate(ts)} · ${esc(fn)}</div>
         <div class="ba-pair">
           <div class="ba-side">
-            <div>Before: <b>${fmtBytes(sz)}</b> · <a href="${origUrl}" target="_blank">Open ↗</a></div>
+            <div>Before: <b>${fmtBytesExact(sz)}</b> · <a href="${origUrl}" target="_blank">Open ↗</a></div>
             <img src="${origUrl}" loading="lazy" onclick="window.open('${origUrl}','_blank')">
           </div>
           <div class="ba-side">
@@ -1701,7 +1322,7 @@ function updateDiet(){
     fetch(resUrl,{method:'HEAD'}).then(r=>{
       const nb=Number(r.headers.get('Content-Length')||0);
       const el=document.getElementById('ba-sz-'+i);
-      if(el&&nb)el.textContent=`${fmtBytes(nb)} (-${((sz-nb)/sz*100).toFixed(0)}%)`;
+      if(el&&nb)el.textContent=`${fmtBytesExact(nb)} (-${((sz-nb)/sz*100).toFixed(0)}%)`;
     }).catch(()=>{});
   });
 }
@@ -1729,6 +1350,335 @@ def sniff_mime(fpath, fallback):
     except OSError:
         pass
     return fallback
+
+
+MIME_EXT_MAP = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tiff",
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/3gpp": ".3gp",
+    "video/3gpp2": ".3g2",
+    "video/webm": ".webm",
+    "video/mpeg": ".mpg",
+    "video/x-matroska": ".mkv",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/aac": ".aac",
+    "audio/amr": ".amr",
+    "audio/ogg": ".ogg",
+    "text/x-vcard": ".vcf",
+    "text/vcard": ".vcf",
+    "application/pdf": ".pdf",
+}
+
+MP4_EPOCH_OFFSET = 2082844800  # seconds between 1904-01-01 and 1970-01-01
+
+
+def _safe_name(s, max_len=48):
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (s or "").strip()).strip("._-")
+    return (cleaned[:max_len] or "unknown").rstrip("._-") or "unknown"
+
+
+def _file_sha1(fpath):
+    h = hashlib.sha1()
+    with open(fpath, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _pick_extension(fpath, ct):
+    real_ct = sniff_mime(fpath, ct or "application/octet-stream").split(";")[0].strip().lower()
+    if real_ct in MIME_EXT_MAP:
+        return MIME_EXT_MAP[real_ct], real_ct
+    ext = mimetypes.guess_extension(real_ct) or os.path.splitext(fpath)[1].lower()
+    if ext == ".jpe":
+        ext = ".jpg"
+    return (ext or ".bin"), real_ct
+
+
+def _jpeg_has_datetime_original(data):
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return True
+    pos = 2
+    n = len(data)
+    while pos + 4 <= n:
+        if data[pos] != 0xFF:
+            break
+        marker = data[pos + 1]
+        if marker in (0xDA, 0xD9):  # SOS / EOI
+            break
+        if marker == 0x00 or (0xD0 <= marker <= 0xD7):
+            pos += 2
+            continue
+        seg_len = struct.unpack(">H", data[pos + 2 : pos + 4])[0]
+        if seg_len < 2 or pos + 2 + seg_len > n:
+            break
+        if marker == 0xE1 and data[pos + 4 : pos + 10] == b"Exif\x00\x00":
+            tiff = data[pos + 10 : pos + 2 + seg_len]
+            if len(tiff) >= 8 and tiff[:2] in (b"II", b"MM"):
+                endian = "<" if tiff[:2] == b"II" else ">"
+                ifd0_off = struct.unpack(endian + "I", tiff[4:8])[0]
+                if ifd0_off + 2 <= len(tiff):
+                    cnt = struct.unpack(endian + "H", tiff[ifd0_off : ifd0_off + 2])[0]
+                    for i in range(cnt):
+                        eoff = ifd0_off + 2 + i * 12
+                        if eoff + 12 > len(tiff):
+                            break
+                        tag = struct.unpack(endian + "H", tiff[eoff : eoff + 2])[0]
+                        if tag == 0x8769:  # ExifIFDPointer
+                            exif_off = struct.unpack(endian + "I", tiff[eoff + 8 : eoff + 12])[0]
+                            if exif_off + 2 <= len(tiff):
+                                ecnt = struct.unpack(endian + "H", tiff[exif_off : exif_off + 2])[0]
+                                for j in range(ecnt):
+                                    ee = exif_off + 2 + j * 12
+                                    if ee + 12 > len(tiff):
+                                        break
+                                    etag = struct.unpack(endian + "H", tiff[ee : ee + 2])[0]
+                                    if etag == 0x9003:  # DateTimeOriginal
+                                        return True
+        pos += 2 + seg_len
+    return False
+
+
+def _inject_jpeg_exif_date(fpath, dt):
+    with open(fpath, "rb") as f:
+        data = f.read()
+    if len(data) < 4 or data[:2] != b"\xff\xd8" or _jpeg_has_datetime_original(data):
+        return False
+    dt_bytes = dt.strftime("%Y:%m:%d %H:%M:%S").encode("ascii") + b"\x00"  # 20 bytes
+    # Build minimal little-endian TIFF with IFD0 (DateTime + ExifIFDPointer) and ExifIFD (DateTimeOriginal + DateTimeDigitized)
+    # Header: 8 bytes; IFD0: 2 + 2*12 + 4 = 30 bytes (at offset 8..38)
+    # ExifIFD: 2 + 2*12 + 4 = 30 bytes (at offset 38..68)
+    # dt_bytes at offset 68..88 (shared by DateTime, DateTimeOriginal, DateTimeDigitized)
+    header = b"II" + struct.pack("<HI", 42, 8)
+    ifd0 = (
+        struct.pack("<H", 2)
+        + struct.pack("<HHII", 0x0132, 2, 20, 68)    # DateTime
+        + struct.pack("<HHII", 0x8769, 4, 1, 38)     # ExifIFDPointer
+        + struct.pack("<I", 0)
+    )
+    exif_ifd = (
+        struct.pack("<H", 2)
+        + struct.pack("<HHII", 0x9003, 2, 20, 68)    # DateTimeOriginal
+        + struct.pack("<HHII", 0x9004, 2, 20, 68)    # DateTimeDigitized
+        + struct.pack("<I", 0)
+    )
+    payload = b"Exif\x00\x00" + header + ifd0 + exif_ifd + dt_bytes
+    app1 = b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
+    # Insert after SOI (or after APP0 JFIF if present)
+    insert_at = 2
+    if len(data) >= 4 and data[2:4] == b"\xff\xe0":
+        app0_len = struct.unpack(">H", data[4:6])[0]
+        if 2 + 2 + app0_len <= len(data):
+            insert_at = 2 + 2 + app0_len
+    with open(fpath, "wb") as f:
+        f.write(data[:insert_at] + app1 + data[insert_at:])
+    return True
+
+
+def _patch_mp4_boxes(f, start, end, mp4_ts):
+    patched = False
+    pos = start
+    while pos + 8 <= end:
+        f.seek(pos)
+        hdr = f.read(8)
+        if len(hdr) < 8:
+            break
+        size, btype = struct.unpack(">I4s", hdr)
+        hdr_len = 8
+        if size == 1:
+            ext = f.read(8)
+            if len(ext) < 8:
+                break
+            size = struct.unpack(">Q", ext)[0]
+            hdr_len = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr_len or pos + size > end:
+            break
+        body_start = pos + hdr_len
+        body_end = pos + size
+        if btype in (b"moov", b"trak", b"mdia"):
+            if _patch_mp4_boxes(f, body_start, body_end, mp4_ts):
+                patched = True
+        elif btype in (b"mvhd", b"tkhd", b"mdhd"):
+            f.seek(body_start)
+            vf = f.read(4)
+            if len(vf) == 4:
+                ver = vf[0]
+                if ver == 0 and body_start + 12 <= body_end:
+                    ctime, mtime = struct.unpack(">II", f.read(8))
+                    if ctime == 0:
+                        f.seek(body_start + 4)
+                        f.write(struct.pack(">II", mp4_ts & 0xFFFFFFFF, (mtime or mp4_ts) & 0xFFFFFFFF))
+                        patched = True
+                elif ver == 1 and body_start + 20 <= body_end:
+                    ctime, mtime = struct.unpack(">QQ", f.read(16))
+                    if ctime == 0:
+                        f.seek(body_start + 4)
+                        f.write(struct.pack(">QQ", mp4_ts, mtime or mp4_ts))
+                        patched = True
+        pos += size
+    return patched
+
+
+def _inject_mp4_creation_time(fpath, ts_sec):
+    mp4_ts = int(ts_sec) + MP4_EPOCH_OFFSET
+    if mp4_ts <= 0:
+        return False
+    size = os.path.getsize(fpath)
+    with open(fpath, "r+b") as f:
+        return _patch_mp4_boxes(f, 0, size, mp4_ts)
+
+
+def _apply_media_metadata(dest_path, real_ct, ts_ms, use_exiftool):
+    if not ts_ms or ts_ms <= 0:
+        return
+    ts_sec = ts_ms / 1000.0
+    dt = datetime.fromtimestamp(ts_sec)
+    if use_exiftool:
+        dt_str = dt.strftime("%Y:%m:%d %H:%M:%S")
+        if real_ct.startswith("image/"):
+            cmd = [
+                "exiftool", "-q", "-q", "-overwrite_original", "-P",
+                "-if", "not $DateTimeOriginal",
+                f"-DateTimeOriginal={dt_str}",
+                f"-CreateDate={dt_str}",
+                f"-ModifyDate={dt_str}",
+                dest_path,
+            ]
+        elif real_ct.startswith("video/"):
+            cmd = [
+                "exiftool", "-q", "-q", "-overwrite_original", "-P",
+                "-if", "not $CreateDate or $CreateDate eq '0000:00:00 00:00:00'",
+                f"-CreateDate={dt_str}",
+                f"-MediaCreateDate={dt_str}",
+                f"-TrackCreateDate={dt_str}",
+                dest_path,
+            ]
+        else:
+            cmd = None
+        if cmd:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        if real_ct in ("image/jpeg", "image/jpg"):
+            try:
+                _inject_jpeg_exif_date(dest_path, dt)
+            except Exception:
+                pass
+        elif real_ct in ("video/mp4", "video/quicktime", "video/3gpp", "video/3gpp2"):
+            try:
+                _inject_mp4_creation_time(dest_path, ts_sec)
+            except Exception:
+                pass
+    try:
+        os.utime(dest_path, (ts_sec, ts_sec))
+    except OSError:
+        pass
+
+
+def export_thread_media(conn, thread_key, thread_label="", items=None, dest_base=None, include_all=False):
+    base = os.path.abspath(os.path.expanduser(dest_base)) if dest_base else EXPORT_DIR
+    folder_name = _safe_name(thread_label or thread_key, max_len=60)
+    dest_dir = os.path.join(base, folder_name)
+    os.makedirs(dest_dir, exist_ok=True)
+
+    # Index existing files in dest_dir by both content hash and embedded source hash8 suffix
+    # (metadata injection alters exported file bytes, so hash8 catches already-exported sources)
+    seen_hashes = set()
+    seen_short = set()
+    hash8_re = re.compile(r"_([0-9a-f]{8})\.[^.]+$", re.IGNORECASE)
+    for fn in os.listdir(dest_dir):
+        fp = os.path.join(dest_dir, fn)
+        if os.path.isfile(fp):
+            m = hash8_re.search(fn)
+            if m:
+                seen_short.add(m.group(1).lower())
+            try:
+                seen_hashes.add(_file_sha1(fp))
+            except OSError:
+                pass
+
+    if items is None:
+        rows = conn.execute(
+            "SELECT id, ts, media FROM messages WHERE thread_key = ? AND media != '' AND media IS NOT NULL ORDER BY ts ASC, id ASC",
+            (thread_key,),
+        ).fetchall()
+        work = []
+        for r in rows:
+            for tok in r["media"].split(";"):
+                if "|" not in tok:
+                    continue
+                ct, rel = tok.split("|", 1)
+                work.append({"id": r["id"], "ts": r["ts"] or 0, "ct": ct, "rel": rel})
+    else:
+        work = items
+
+    use_exiftool = shutil.which("exiftool") is not None
+    exported = 0
+    skipped = 0
+    errors = 0
+    total_bytes = 0
+    contact_slug = _safe_name(thread_label or thread_key, max_len=24)
+
+    for item in work:
+        rel = item.get("rel", "")
+        ct = item.get("ct", "")
+        ts_ms = item.get("ts") or 0
+        mid = item.get("id") or 0
+        fpath = resolve_media_path(rel)
+        if not fpath or not os.path.isfile(fpath):
+            errors += 1
+            continue
+        ext, real_ct = _pick_extension(fpath, ct)
+        if not include_all and not (real_ct.startswith("image/") or real_ct.startswith("video/")):
+            skipped += 1
+            continue
+        try:
+            digest = _file_sha1(fpath)
+        except OSError:
+            errors += 1
+            continue
+        if digest in seen_hashes or digest[:8] in seen_short:
+            skipped += 1
+            continue
+        seen_hashes.add(digest)
+        seen_short.add(digest[:8])
+
+        dt_prefix = datetime.fromtimestamp(ts_ms / 1000.0).strftime("%Y%m%d_%H%M%S") if ts_ms > 0 else "00000000_000000"
+        out_name = f"{dt_prefix}_{contact_slug}_{mid}_{digest[:8]}{ext}"
+        dest_path = os.path.join(dest_dir, out_name)
+        if os.path.exists(dest_path):
+            skipped += 1
+            continue
+        try:
+            shutil.copy2(fpath, dest_path)
+            _apply_media_metadata(dest_path, real_ct, ts_ms, use_exiftool)
+            total_bytes += os.path.getsize(dest_path)
+            exported += 1
+        except Exception:
+            errors += 1
+
+    return {
+        "dest_dir": dest_dir,
+        "exported": exported,
+        "skipped": skipped,
+        "errors": errors,
+        "total_bytes": total_bytes,
+        "metadata_mode": "exiftool" if use_exiftool else "builtin (JPEG EXIF + MP4 atoms + mtime)",
+    }
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -1797,6 +1747,48 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_HEAD(self):
         self.do_GET()
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        clen = parse_int(self.headers.get("Content-Length"), 0) or 0
+        raw = self.rfile.read(clen) if clen > 0 else b"{}"
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            self.send_json({"error": "Invalid JSON body"}, status=400)
+            return
+
+        if u.path == "/api/export_media":
+            tk = body.get("thread") or ""
+            if not tk:
+                self.send_json({"error": "Missing thread"}, status=400)
+                return
+            try:
+                with get_conn() as conn:
+                    res = export_thread_media(
+                        conn,
+                        tk,
+                        thread_label=body.get("label") or "",
+                        items=body.get("items"),
+                        dest_base=body.get("dest_base"),
+                        include_all=bool(body.get("include_all")),
+                    )
+                self.send_json(res)
+            except Exception as e:
+                self.send_json({"error": str(e)}, status=500)
+        elif u.path == "/api/reveal_dir":
+            path = body.get("path") or ""
+            if not path or not os.path.isdir(path):
+                self.send_json({"error": "Directory not found"}, status=404)
+                return
+            cmd = ["open", path] if sys.platform == "darwin" else ["xdg-open", path]
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.send_json({"ok": True})
+            except Exception as e:
+                self.send_json({"error": str(e)}, status=500)
+        else:
+            self.send_error(404, "Not found")
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -1881,7 +1873,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main(argv=None):
-    global WORK_DIR, DB_PATH, MEDIA_DIR, HOST, PORT
+    global WORK_DIR, DB_PATH, MEDIA_DIR, EXPORT_DIR, HOST, PORT
     parser = argparse.ArgumentParser(
         description="Serve the local SMS/MMS Workbench UI for any messages.db + media/ archive.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1893,6 +1885,7 @@ def main(argv=None):
     parser.add_argument("-d", "--dir", dest="work_dir", default=".", help="Archive directory (default: current directory)")
     parser.add_argument("--db", dest="db_path", help="SQLite database path (default: <dir>/messages.db)")
     parser.add_argument("--media", dest="media_dir", help="Media directory path (default: <dir>/media or <db_dir>/media)")
+    parser.add_argument("--exports", dest="export_dir", help="Default media export directory (default: <dir>/exports)")
     parser.add_argument("--host", default=HOST, help=f"Bind host (default: {HOST})")
     parser.add_argument("-p", "--port", type=int, default=PORT, help=f"Bind port (default: {PORT})")
 
@@ -1911,6 +1904,7 @@ def main(argv=None):
         MEDIA_DIR = os.path.join(os.path.dirname(DB_PATH), "media")
     else:
         MEDIA_DIR = os.path.join(WORK_DIR, "media")
+    EXPORT_DIR = os.path.abspath(os.path.expanduser(args.export_dir)) if args.export_dir else os.path.join(WORK_DIR, "exports")
 
     HOST = args.host
     PORT = args.port
